@@ -127,6 +127,16 @@ This is appended to any text reply sent by flood because the sender has not adve
 ⚠️ This reply was flood-sent because I do not have your advert. Please send an advert for reliable future replies.
 ```
 
+## Path hash size notice
+
+Sent instead of the normal reply when a command (`wx`, `fish`, `ping`, `bot`) arrives
+with 1-byte path hashes, by DM or on the channel it came from. Not sent on the API
+channel, and ordinary chat is never answered:
+
+```text
+This bot needs 2-byte path hashes. Set Path Hash Size to 2 bytes (or 3) in your MeshCore settings and try again.
+```
+
 ## JSON replies
 
 Appending `json` to a command returns compact JSON rather than the text above. Representative shapes are below.

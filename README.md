@@ -107,6 +107,12 @@ default scope. Startup checks support for both regional and forced-unscoped send
 and fails if either is unavailable. Advertisements and firmware-generated control
 packets are outside this application-message policy.
 
+To turn region codes off everywhere, set `"region_codes": false` in `config.json`
+(default `true`). The bot then accepts commands on every channel, including
+`#fishing`, whatever region they carry or none, never sends the region notice, and
+forces unscoped flood delivery for all outgoing messages, exactly as API replies
+already do. `fishing_region` is ignored and its scope is not probed at startup.
+
 MeshCore's app saves the sending region scope per channel, while each RF packet
 carries message-dependent transport codes. The bot checks the first transport code
 against `us-la-msy` using the [firmware algorithm](https://github.com/meshcore-dev/MeshCore/blob/main/src/helpers/TransportKeyStore.cpp),
@@ -172,6 +178,12 @@ applies to bot-originated channel, flood, and direct messages, limits a flood pa
 32 hops, and requires every repeater carrying the traffic to run MeshCore firmware
 1.14 or newer. Startup fails instead of silently falling back to one-byte paths when
 the companion does not support or retain the setting.
+
+The bot also requires two-byte (or three-byte) path hashes on incoming commands. A
+command whose packet used one-byte hashes is not run; the sender gets a short notice
+asking them to set Path Hash Size to 2 bytes (no notice on the API channel, and
+ordinary chat is ignored silently). Direct-routed DMs, whose hash size MeshCore does
+not report, are still accepted.
 
 Also configure `test_channel_index` as `test` (or set both matching values in
 `config.json`). The bot verifies that channel at startup and uses it only for public

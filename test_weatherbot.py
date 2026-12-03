@@ -369,6 +369,14 @@ class RoutingPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mesh.commands.sent_scopes, ["#us-la-msy"] * 5)
         self.assertEqual(mesh.commands.scope_calls, ["#us-la-msy", None])
 
+    async def test_region_codes_disabled_forces_unscoped_dm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot, mesh, _contact = self.make_bot_and_mesh(directory)
+            bot.config = weatherbot.replace(bot.config, region_codes=False)
+            self.assertTrue(await bot.send_dm_with_fallback(mesh, "313233343536", "weather"))
+        self.assertEqual(mesh.commands.sent_scopes, ["*"] * 5)
+        self.assertEqual(mesh.commands.scope_calls, ["*", None])
+
     async def test_ack_received_before_wait_prevents_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             bot, mesh, _contact = self.make_bot_and_mesh(directory)
@@ -913,6 +921,103 @@ class RegionTests(unittest.IsolatedAsyncioTestCase):
         for name in (None, "us-msy", "us-gulf", "US-LA-MSY"):
             self.assertFalse(weatherbot.has_required_region(weatherbot.InboundMessage("ping", region=name)))
         self.assertFalse(weatherbot.has_required_region(weatherbot.InboundMessage("ping", region="us-la-msy", required_region_match=False)))
+
+
+class PathHashTests(unittest.IsolatedAsyncioTestCase):
+    def make_bot(self, directory):
+        return weatherbot.WeatherBot(
+            make_config(Path(directory) / "state.json"), weather=FakeBriefWeather()
+        )
+
+    def channel_message(self, text, mode, channel_index=1, **changes):
+        return weatherbot.InboundMessage(
+            text, channel_index=channel_index, sender_timestamp=100,
+            region="us-la-msy", path_hash_mode=mode, **changes,
+        )
+
+    def test_known_one_byte_hash_is_the_only_rejection(self):
+        for mode, accepted in ((0, False), (1, True), (2, True), (-1, True), (None, True)):
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    weatherbot.has_required_path_hash(
+                        weatherbot.InboundMessage("ping", path_hash_mode=mode)
+                    ),
+                    accepted,
+                )
+
+    def test_hint_fits_one_mesh_message(self):
+        self.assertLessEqual(len(weatherbot.PATH_HASH_REQUIRED_TEXT.encode("utf-8")), 140)
+
+    async def test_one_byte_channel_command_gets_hint_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            commands = FakeSetupCommands()
+            message = self.channel_message("Alice: wx 60601", 0)
+            with self.assertLogs("weatherbot", level="INFO") as logs:
+                self.assertTrue(await bot.handle_message(FakeMesh(commands), message))
+            self.assertTrue(await bot.handle_message(FakeMesh(commands), message))
+            self.assertEqual(
+                commands.channel_messages, [(1, weatherbot.PATH_HASH_REQUIRED_TEXT)]
+            )
+            self.assertEqual(commands.sent_scopes, ["#us-la-msy"])
+            self.assertIn(
+                "Ignoring command on channel 1: 1-byte path hashes", " ".join(logs.output)
+            )
+
+    async def test_one_byte_chat_is_ignored_silently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            commands = FakeSetupCommands()
+            with self.assertNoLogs("weatherbot", level="INFO"):
+                self.assertFalse(await bot.handle_message(
+                    FakeMesh(commands), self.channel_message("Alice: hello", 0)
+                ))
+            self.assertEqual(commands.channel_messages, [])
+
+    async def test_one_byte_api_channel_command_is_not_answered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            commands = FakeSetupCommands()
+            with self.assertLogs("weatherbot", level="INFO") as logs:
+                self.assertTrue(await bot.handle_message(
+                    FakeMesh(commands),
+                    self.channel_message("Alice: wx 60601 api2", 0, channel_index=3),
+                ))
+            self.assertEqual(commands.channel_messages, [])
+            self.assertIn("1-byte path hashes", " ".join(logs.output))
+
+    async def test_larger_or_unknown_hashes_are_answered(self):
+        for mode in (1, 2, -1, None):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as directory:
+                    bot = self.make_bot(directory)
+                    commands = FakeSetupCommands()
+                    self.assertTrue(await bot.handle_message(
+                        FakeMesh(commands), self.channel_message("Alice: wx 60601", mode)
+                    ))
+                    self.assertTrue(commands.channel_messages)
+                    self.assertNotIn(
+                        weatherbot.PATH_HASH_REQUIRED_TEXT,
+                        [text for _index, text in commands.channel_messages],
+                    )
+
+    async def test_one_byte_dm_gets_hint_by_dm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            bot._contacts["313233343536"] = {
+                "public_key": "313233343536" + "00" * 26,
+                "adv_name": "Alice",
+                "out_path_len": 2,
+            }
+            commands = FakeRoutingCommands()
+            bot._recent_acks.append(commands.ack.hex())
+            self.assertTrue(await bot.handle_message(FakeMesh(commands), weatherbot.InboundMessage(
+                "ping", sender_prefix="313233343536", sender_timestamp=100, path_hash_mode=0,
+            )))
+            self.assertEqual(
+                [text for _contact, text, _ts, _attempt in commands.attempts],
+                [weatherbot.PATH_HASH_REQUIRED_TEXT],
+            )
 
 
 class MeshAdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -1751,11 +1856,15 @@ class FishingChannelTests(unittest.IsolatedAsyncioTestCase):
             config = weatherbot.load_config(path)
             self.assertEqual((config.fishing_channel_index, config.fishing_channel_name,
                               config.fishing_region), (4, "fishing", "us-gc"))
+            self.assertTrue(config.region_codes)
+            path.write_text(json.dumps({**base, "region_codes": False}), encoding="utf-8")
+            self.assertFalse(weatherbot.load_config(path).region_codes)
             for changes, error in (
                 ({"fishing_channel_index": 1}, "must differ"),
                 ({"fishing_channel_index": 40}, "between 0 and 39"),
                 ({"fishing_channel_index": 4, "fishing_region": ""}, "fishing_region"),
                 ({"fishing_channel_index": 4, "fishing_channel_key": "bad"}, ""),
+                ({"region_codes": "false"}, "region_codes must be true or false"),
             ):
                 with self.subTest(changes=changes):
                     path.write_text(json.dumps({**base, **changes}), encoding="utf-8")
@@ -1789,6 +1898,23 @@ class SimulateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("reply on #fishing (channel 4), flood scope #us-gc", output)
             self.assertIn("summary Grand Isle 70357", output)
             self.assertIn("1 message(s) would be sent", output)
+
+    async def test_region_codes_disabled_accepts_and_sends_unscoped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for channel, text, region in (
+                ("fishing", "fish 70357", "none"),
+                ("fishing", "fish 70357", "us-la-msy"),
+                ("Weather", "wx 60601", "none"),
+            ):
+                with self.subTest(channel=channel, region=region):
+                    code, output = await self.run_simulation(
+                        directory, text, channel=channel, region=region,
+                        region_codes=False,
+                    )
+                    self.assertEqual(code, 0)
+                    self.assertNotIn("region code", output)
+                    self.assertIn("flood scope *", output)
+                    self.assertNotIn("flood scope #", output)
 
     async def test_wrong_region_and_unscoped_get_region_notice(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -60,6 +60,12 @@ REGION_REQUIRED_TEXT = (
     'Fishing commands need the "{region}" region code. '
     "Set your region to {region} and try again."
 )
+# Incoming path_hash_mode: 0 = 1-byte, 1 = 2-byte, 2 = 3-byte hashes per hop.
+MIN_PATH_HASH_MODE = 1
+PATH_HASH_REQUIRED_TEXT = (
+    "This bot needs 2-byte path hashes. Set Path Hash Size to 2 bytes "
+    "(or 3) in your MeshCore settings and try again."
+)
 RAW_PATH_CACHE_SECONDS = 10.0
 ANALYZER_BASE_URL = "https://analyzer.gulfcoastmesh.org"
 ANALYZER_PACKET_URL = ANALYZER_BASE_URL + "/#/packet/{}/route"
@@ -176,6 +182,8 @@ class BotConfig:
     fishing_channel_name: str = "fishing"
     fishing_channel_key: str = ""
     fishing_region: str = "us-gc"
+    # False: ignore incoming region codes and send everything unscoped.
+    region_codes: bool = True
     bot_latitude: Optional[float] = None
     bot_longitude: Optional[float] = None
 
@@ -645,7 +653,9 @@ class WeatherBot:
             for api in (False, True):
                 async with self._flood_scope_unlocked(mesh, api=api):
                     pass
-            if self.config.fishing_channel_index is not None:
+            if not self.config.region_codes:
+                LOG.info("Region codes are disabled: accepting and sending unscoped")
+            elif self.config.fishing_channel_index is not None:
                 async with self._flood_scope_unlocked(
                     mesh, region=self.config.fishing_region
                 ):
@@ -734,7 +744,8 @@ class WeatherBot:
         else:
             LOG.info(
                 "#fishing is ready on channel %d (requires region %s)",
-                self.config.fishing_channel_index, self.config.fishing_region,
+                self.config.fishing_channel_index,
+                self.config.fishing_region if self.config.region_codes else "none",
             )
 
     async def _ensure_fishing_channel_unlocked(self, mesh: Any) -> None:
@@ -782,7 +793,7 @@ class WeatherBot:
 
     def _channel_region(self, channel_index: Optional[int]) -> Optional[str]:
         """Return the region a channel's commands must carry; None means exempt."""
-        if channel_index is None:
+        if channel_index is None or not self.config.region_codes:
             return None
         if channel_index == self.config.fishing_channel_index:
             return self.config.fishing_region
@@ -998,6 +1009,18 @@ class WeatherBot:
                 if message.channel_index == self.config.fishing_channel_index:
                     return await self._reply_region_required(mesh, message, region)
             return False
+        if not has_required_path_hash(message):
+            if not BOT_COMMAND_WORD.match(command_text(message.text, message.is_channel)):
+                return False
+            LOG.info(
+                "Ignoring command %s: 1-byte path hashes, requires 2+",
+                f"on channel {message.channel_index}" if message.is_channel
+                else f"from {(message.sender_prefix or 'unknown')[:12]}",
+            )
+            if message.is_channel and message.channel_index == self.config.api_channel_index:
+                # A plain-text hint would confuse JSON/API v2 clients.
+                return True
+            return await self._reply_path_hash_required(mesh, message)
         command = command_text(message.text, message.is_channel)
         # Explicit opt-in only; the original message remains the deduplication key.
         if re.search(r"\s+api2\s*$", command, re.IGNORECASE):
@@ -1354,6 +1377,18 @@ class WeatherBot:
         )
         return True
 
+    async def _reply_path_hash_required(
+        self, mesh: Any, message: InboundMessage
+    ) -> bool:
+        """Tell a 1-byte-hash sender to switch to 2-byte path hashes."""
+        request_key = self._request_key(message)
+        if request_key is not None:
+            if self._is_seen(request_key):
+                return True
+            self._note_seen(request_key)
+        await self._reply(mesh, message, PATH_HASH_REQUIRED_TEXT)
+        return True
+
     async def _reply(
         self, mesh: Any, message: InboundMessage, response: str | dict[str, Any]
     ) -> None:
@@ -1506,12 +1541,16 @@ class WeatherBot:
         for chunk in chunks:
             await self.send_dm_with_fallback(mesh, message.sender_prefix, chunk, api=True)
 
+    def flood_scope(self, *, api: bool = False, region: str = REGION) -> str:
+        """Return the outgoing scope; "*" forces unscoped flood delivery."""
+        return "*" if api or not self.config.region_codes else f"#{region}"
+
     @asynccontextmanager
     async def _flood_scope_unlocked(
         self, mesh: Any, *, api: bool = False, region: str = REGION
     ):
         """Select temporary scope while the caller holds the mesh lock."""
-        scope = "*" if api else f"#{region}"
+        scope = self.flood_scope(api=api, region=region)
         failed = False
         try:
             self._require_event(
@@ -1982,6 +2021,12 @@ def has_required_region(message: InboundMessage, region: str = REGION) -> bool:
     if message.required_region_match is not None:
         return message.required_region_match
     return (message.region or "").strip().removeprefix("#") == region
+
+
+def has_required_path_hash(message: InboundMessage) -> bool:
+    """Reject only a known 1-byte hash; direct-routed (-1) or unknown size passes."""
+    mode = message.path_hash_mode
+    return mode is None or mode < 0 or mode >= MIN_PATH_HASH_MODE
 
 
 def region_or_none(payload: Any) -> Optional[str]:
@@ -2672,9 +2717,12 @@ def load_config(path: Path) -> BotConfig:
         fishing_channel_name=str(raw.get("fishing_channel_name", "fishing")).lstrip("#"),
         fishing_channel_key=str(raw.get("fishing_channel_key", "")),
         fishing_region=str(raw.get("fishing_region", "us-gc")).strip().lstrip("#"),
+        region_codes=raw.get("region_codes", True),
         bot_latitude=float_or_none(raw.get("bot_latitude")),
         bot_longitude=float_or_none(raw.get("bot_longitude")),
     )
+    if not isinstance(config.region_codes, bool):
+        raise SystemExit("region_codes must be true or false")
     if not 1 <= config.repeater_port <= 65535:
         raise SystemExit("repeater_port must be between 1 and 65535")
     if not 0 <= config.weather_channel_index <= 39:
@@ -2886,7 +2934,7 @@ async def simulate_message(
 
             async def print_dm(_mesh: Any, _prefix: Any, chunk: str, *, api: bool = False) -> bool:
                 commands.sent += 1
-                print(f"--- DM reply, flood scope {'*' if api else '#' + REGION} "
+                print(f"--- DM reply, flood scope {bot.flood_scope(api=api)} "
                       f"if flooded ---\n{chunk}", flush=True)
                 return True
 
