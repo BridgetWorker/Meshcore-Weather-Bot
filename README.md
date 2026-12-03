@@ -119,6 +119,26 @@ malformed packets, and unresolved scopes are rejected unless a resolved matching
 region is available. Region matching is a routing check, not
 sender authentication.
 
+### Temporarily disabling region codes
+
+Set `"region_codes_enabled": false` in `config.json`, or start the bot with
+`--no-region-codes`, to turn region codes off. The flag wins over the config for that
+run, and there is no flag to force them on. A restart is required to apply either
+change. The key must be a JSON boolean and defaults to `true`.
+
+While region codes are off, the switch works in both directions on every regional
+channel (`#Weather`, `#test` and `#fishing`). Commands are accepted with any region
+or none, and the `#fishing` region notice is never sent. Every non-API message, including
+scheduled and personal alerts and flood fallbacks, is sent with the forced-unscoped
+flood scope, as API replies already are. Startup probes only the forced-unscoped scope,
+so the bot can run when regional scoping is what is broken, and logs one warning per
+connection. Other channel rules are unchanged. The `ping` `Region:` line still shows the
+observed region.
+
+The risk: anyone on those channels can trigger commands whatever their region, replies
+flood unscoped across the whole mesh, and repeaters that enforce regions may treat
+unscoped floods differently. Turn region codes back on and restart when you are done.
+
 Before a DM reply the bot
 refreshes the sender's route from its newest advert path (`get_advert_path`), then uses
 that route and waits for the MeshCore ACK. It makes the initial routed attempt plus the
@@ -240,7 +260,9 @@ python weatherbot.py --config config.json --simulate "fish moon 70357" --channel
 `--channel` is a configured channel name or `dm` (default `fishing`). `--region` defaults
 to the region that channel requires; pass another region, or `none`, to check that the
 message is ignored. The exit status is 0 when the bot would reply, 1 when it would ignore
-the message, and 2 when the channel is not configured.
+the message, and 2 when the channel is not configured. `--no-region-codes` works
+with `--simulate` too: the header says region codes are off, replies show scope `*`,
+and a command without a region is answered.
 
 Run the unit tests:
 

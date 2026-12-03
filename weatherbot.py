@@ -176,6 +176,7 @@ class BotConfig:
     fishing_channel_name: str = "fishing"
     fishing_channel_key: str = ""
     fishing_region: str = "us-gc"
+    region_codes_enabled: bool = True
     bot_latitude: Optional[float] = None
     bot_longitude: Optional[float] = None
 
@@ -642,10 +643,19 @@ class WeatherBot:
                 )
             LOG.info("Companion path hash mode set to 1 (two bytes per hop)")
             # Probe both modes before any application messages can be sent.
-            for api in (False, True):
+            if not self.config.region_codes_enabled:
+                LOG.warning(
+                    "Region codes are disabled (region_codes_enabled is false or "
+                    "--no-region-codes): accepting commands from any region and "
+                    "sending unscoped. Turn them back on and restart when done."
+                )
+            for api in (False, True) if self.config.region_codes_enabled else (True,):
                 async with self._flood_scope_unlocked(mesh, api=api):
                     pass
-            if self.config.fishing_channel_index is not None:
+            if (
+                self.config.fishing_channel_index is not None
+                and self.config.region_codes_enabled
+            ):
                 async with self._flood_scope_unlocked(
                     mesh, region=self.config.fishing_region
                 ):
@@ -791,6 +801,18 @@ class WeatherBot:
         ):
             return REGION
         return None
+
+    def _required_region(self, channel_index: Optional[int]) -> Optional[str]:
+        """Return the region the inbound gate enforces; None means exempt."""
+        if not self.config.region_codes_enabled:
+            return None
+        return self._channel_region(channel_index)
+
+    def _outgoing_scope(self, api: bool, region: str) -> str:
+        """Return the flood scope for a send; "*" is the forced-unscoped scope."""
+        if api or not self.config.region_codes_enabled:
+            return "*"
+        return f"#{region}"
 
     def _remember_raw_channel_event(self, payload: Any) -> None:
         if not isinstance(payload, dict):
@@ -982,7 +1004,7 @@ class WeatherBot:
             self.config.fishing_channel_index,
         ):
             return False
-        region = self._channel_region(message.channel_index)
+        region = self._required_region(message.channel_index)
         if region is not None and not has_required_region(message, region):
             if BOT_COMMAND_WORD.match(command_text(message.text, True)):
                 # Say why for whoever runs the bot; only #fishing tells the sender.
@@ -1511,7 +1533,7 @@ class WeatherBot:
         self, mesh: Any, *, api: bool = False, region: str = REGION
     ):
         """Select temporary scope while the caller holds the mesh lock."""
-        scope = "*" if api else f"#{region}"
+        scope = self._outgoing_scope(api, region)
         failed = False
         try:
             self._require_event(
@@ -2672,9 +2694,12 @@ def load_config(path: Path) -> BotConfig:
         fishing_channel_name=str(raw.get("fishing_channel_name", "fishing")).lstrip("#"),
         fishing_channel_key=str(raw.get("fishing_channel_key", "")),
         fishing_region=str(raw.get("fishing_region", "us-gc")).strip().lstrip("#"),
+        region_codes_enabled=raw.get("region_codes_enabled", True),
         bot_latitude=float_or_none(raw.get("bot_latitude")),
         bot_longitude=float_or_none(raw.get("bot_longitude")),
     )
+    if not isinstance(config.region_codes_enabled, bool):
+        raise SystemExit("region_codes_enabled must be true or false")
     if not 1 <= config.repeater_port <= 65535:
         raise SystemExit("repeater_port must be between 1 and 65535")
     if not 0 <= config.weather_channel_index <= 39:
@@ -2767,6 +2792,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--region",
         help="with --simulate: region the message carries; default is the region "
         "the channel requires, and 'none' sends it unscoped",
+    )
+    parser.add_argument(
+        "--no-region-codes",
+        action="store_true",
+        help="turn region codes off for this run: accept commands from any region "
+        "and send unscoped (also applies to --simulate)",
     )
     return parser.parse_args(argv)
 
@@ -2886,7 +2917,7 @@ async def simulate_message(
 
             async def print_dm(_mesh: Any, _prefix: Any, chunk: str, *, api: bool = False) -> bool:
                 commands.sent += 1
-                print(f"--- DM reply, flood scope {'*' if api else '#' + REGION} "
+                print(f"--- DM reply, flood scope {bot._outgoing_scope(api, REGION)} "
                       f"if flooded ---\n{chunk}", flush=True)
                 return True
 
@@ -2899,7 +2930,8 @@ async def simulate_message(
                 received_at=now, sender_timestamp=int(now.timestamp()),
             )
             where = f"#{channel.lstrip('#')} (channel {index})"
-        print(f"=== {text!r} on {where}, region {region or 'none'} ===", flush=True)
+        codes = "" if config.region_codes_enabled else ", region codes off"
+        print(f"=== {text!r} on {where}, region {region or 'none'}{codes} ===", flush=True)
         try:
             handled = await bot.handle_message(mesh, message)
         finally:
@@ -2920,6 +2952,8 @@ async def _true() -> bool:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     config = load_config(Path(args.config))
+    if args.no_region_codes:
+        config = replace(config, region_codes_enabled=False)
     logging.basicConfig(
         level=getattr(logging, config.log_level, logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

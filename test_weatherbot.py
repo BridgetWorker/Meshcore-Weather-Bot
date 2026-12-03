@@ -6,7 +6,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from meshcore import EventType
 
@@ -1485,6 +1485,215 @@ class CommandFeatureTests(unittest.IsolatedAsyncioTestCase):
     async def test_api_command_parsers(self):
         self.assertTrue(weatherbot.BOT_API_COMMAND.fullmatch("bot json api"))
         self.assertEqual(weatherbot.WX_ALL_API_COMMAND.fullmatch("wx 70818 JSON ALL API").group(1), "70818")
+
+
+class RegionCodesSwitchTests(unittest.IsolatedAsyncioTestCase):
+    class FishingSetupCommands(FakeSetupCommands):
+        async def get_channel(self, index):
+            event = await super().get_channel(index)
+            if index == 4:
+                event.payload["channel_name"] = "#Fishing"
+            return event
+
+    def write_config(self, directory, **extra):
+        path = Path(directory) / "config.json"
+        values = {"noaa_user_agent": "weatherbot-tests (tests@example.com)",
+                  "alert_zip_codes": [], **extra}
+        path.write_text(json.dumps(values), encoding="utf-8")
+        return path
+
+    def make_bot(self, directory, **changes):
+        changes.setdefault("fishing_channel_index", 4)
+        changes.setdefault("region_codes_enabled", False)
+        return weatherbot.WeatherBot(
+            make_config(Path(directory) / "state.json", **changes),
+            weather=FakeFishingWeather(), fishing=FakeFishing(),
+        )
+
+    def test_config_default_and_boolean_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertTrue(weatherbot.load_config(self.write_config(directory)).region_codes_enabled)
+            for value in (True, False):
+                config = weatherbot.load_config(
+                    self.write_config(directory, region_codes_enabled=value))
+                self.assertIs(config.region_codes_enabled, value)
+
+    def test_config_rejects_non_boolean_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for value in ("false", "true", 0, 1, None, [], {}):
+                with self.subTest(value=value):
+                    with self.assertRaises(SystemExit) as raised:
+                        weatherbot.load_config(
+                            self.write_config(directory, region_codes_enabled=value))
+                    self.assertIn("region_codes_enabled", str(raised.exception))
+
+    def test_example_config_enables_region_codes(self):
+        example = json.loads(Path("config.json.example").read_text(encoding="utf-8"))
+        self.assertIs(example["region_codes_enabled"], True)
+
+    def test_flag_turns_region_codes_off_for_run_and_simulate(self):
+        self.assertTrue(weatherbot.parse_args(["--no-region-codes"]).no_region_codes)
+        self.assertFalse(weatherbot.parse_args([]).no_region_codes)
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(self.write_config(directory))
+            for flags, expected in (([], True), (["--no-region-codes"], False)):
+                for extra in ([], ["--simulate", "fish help"]):
+                    with self.subTest(flags=flags, extra=extra):
+                        bot_class = MagicMock()
+                        simulate = MagicMock()
+                        with patch.object(weatherbot, "WeatherBot", bot_class), \
+                                patch.object(weatherbot, "simulate_message", simulate), \
+                                patch.object(weatherbot.asyncio, "run") as run:
+                            run.return_value = 0
+                            weatherbot.main(["-c", path, *flags, *extra])
+                        config = (simulate.call_args.args[0] if extra
+                                  else bot_class.call_args.args[0])
+                        self.assertIs(config.region_codes_enabled, expected)
+                        run.assert_called_once()
+
+    async def test_inbound_commands_accepted_on_every_channel_without_notice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            for text, channel in (("wx 60601", 1), ("ping", 2), ("fish 70357", 4)):
+                for region, status in (
+                    (None, None), ("us-la", None), ("us-gc", False),
+                    ("us-la-msy", False), (None, False),
+                ):
+                    with self.subTest(text=text, region=region, status=status):
+                        bot._seen_requests.clear()
+                        commands = FakeSetupCommands()
+                        handled = await bot.handle_message(
+                            FakeMesh(commands), weatherbot.InboundMessage(
+                                f"Alice: {text}", channel_index=channel,
+                                sender_timestamp=100, region=region,
+                                required_region_match=status,
+                            ))
+                        self.assertTrue(handled)
+                        self.assertTrue(commands.channel_messages)
+                        self.assertNotIn(
+                            weatherbot.REGION_REQUIRED_TEXT.format(region="us-gc"),
+                            [item[1] for item in commands.channel_messages],
+                        )
+                        self.assertEqual(set(commands.sent_scopes), {"*"})
+                        self.assertIsNone(commands.scope)
+
+    async def test_other_channel_rules_still_apply_when_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            commands = FakeSetupCommands()
+            # wx is not allowed in #fishing and fish is not allowed in #Weather.
+            for text, channel in (("wx 60601", 4), ("fish 70357", 1)):
+                self.assertFalse(await bot.handle_message(
+                    FakeMesh(commands), weatherbot.InboundMessage(
+                        f"Alice: {text}", channel_index=channel, sender_timestamp=100)))
+            self.assertFalse(commands.channel_messages)
+
+    async def test_ping_region_line_still_shows_observed_region(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            self.assertEqual(bot._channel_region(2), "us-la-msy")
+            self.assertEqual(bot._channel_region(4), "us-gc")
+            commands = FakeSetupCommands()
+            self.assertTrue(await bot.handle_message(
+                FakeMesh(commands), weatherbot.InboundMessage(
+                    "Alice: ping", channel_index=2, sender_timestamp=100,
+                    region="us-la-msy", required_region_match=False)))
+            self.assertIn("Region: us-la-msy", commands.channel_messages[0][1])
+
+    async def test_outbound_scope_is_unscoped_and_cleared(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory, alert_zip_codes=["60601"])
+            bot.weather = FakeAlertWeather()
+            commands = FakeSetupCommands()
+            mesh = FakeMesh(commands)
+            await bot.send_channel(mesh, "reply", 2)
+            await bot.send_channel(mesh, "fishing", 4)
+            await bot.send_channel(mesh, "api", 3, api=True)
+            self.assertEqual(commands.sent_scopes, ["*", "*", "*"])
+            self.assertEqual(commands.scope_calls, ["*", None] * 3)
+            self.assertIsNone(commands.scope)
+            commands = FakeSetupCommands()
+            self.assertEqual(await bot.poll_alerts(FakeMesh(commands)), 1)
+            self.assertTrue(commands.sent_scopes)
+            self.assertEqual(set(commands.sent_scopes), {"*"})
+            self.assertIsNone(commands.scope)
+
+    async def test_personal_alert_and_dm_flood_fallback_are_unscoped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            bot.weather = FakeAlertWeather()
+            bot._report_subscriptions["313233343536"] = ["60601"]
+            bot._contacts["313233343536"] = {
+                "public_key": "313233343536" + "00" * 26, "out_path_len": -1,
+            }
+            commands = FakeRoutingCommands()
+            commands.flood = True
+            self.assertEqual(await bot.poll_alerts(FakeMesh(commands)), 1)
+            self.assertTrue(commands.sent_scopes)
+            self.assertEqual(set(commands.sent_scopes), {"*"})
+            self.assertEqual(commands.scope_calls[-1], None)
+            self.assertIsNone(commands.scope)
+
+    async def test_enabled_scope_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory, region_codes_enabled=True)
+            commands = FakeSetupCommands()
+            mesh = FakeMesh(commands)
+            await bot.send_channel(mesh, "reply", 2)
+            await bot.send_channel(mesh, "fishing", 4)
+            await bot.send_channel(mesh, "api", 3, api=True)
+            self.assertEqual(commands.sent_scopes, ["#us-la-msy", "#us-gc", "*"])
+
+    async def test_startup_probes_only_unscoped_when_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory)
+            commands = self.FishingSetupCommands()
+            with self.assertLogs("weatherbot", level="WARNING") as logs:
+                await bot._prepare_mesh(FakeMesh(commands))
+            self.assertEqual(commands.scope_calls, ["*", None])
+            self.assertTrue(any("Region codes are disabled" in line for line in logs.output))
+
+    async def test_startup_probes_regions_when_enabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = self.make_bot(directory, region_codes_enabled=True)
+            commands = self.FishingSetupCommands()
+            await bot._prepare_mesh(FakeMesh(commands))
+            self.assertEqual(
+                [scope for scope in commands.scope_calls if scope],
+                ["#us-la-msy", "*", "#us-gc"],
+            )
+
+    async def test_simulate_reflects_switch_and_leaves_state_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state.json"
+            state.write_text("{}", encoding="utf-8")
+            helper = SimulateTests()
+            for channel in ("fishing", "Weather"):
+                text = "fish 70357" if channel == "fishing" else "wx 60601"
+                with self.subTest(channel=channel):
+                    code, output = await helper.run_simulation(
+                        directory, text, channel=channel, region="none",
+                        region_codes_enabled=False,
+                    )
+                    self.assertEqual(code, 0)
+                    self.assertIn("region codes off", output)
+                    self.assertIn("flood scope *", output)
+                    self.assertNotIn("flood scope #", output)
+            code, output = await helper.run_simulation(
+                directory, "fish moon 70357", channel="dm", region_codes_enabled=False)
+            self.assertEqual(code, 0)
+            self.assertIn("flood scope * if flooded", output)
+            code, output = await helper.run_simulation(
+                directory, "wx report 70357", channel="dm", region_codes_enabled=False)
+            self.assertEqual(code, 0)
+            self.assertEqual(state.read_text(encoding="utf-8"), "{}")
+
+    async def test_simulate_enabled_still_ignores_region_less_weather(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, output = await SimulateTests().run_simulation(
+                directory, "wx 60601", channel="Weather", region="none")
+            self.assertEqual(code, 1)
+            self.assertNotIn("region codes off", output)
 
 
 if __name__ == "__main__":

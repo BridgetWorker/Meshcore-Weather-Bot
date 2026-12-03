@@ -20,6 +20,7 @@
   "fishing_channel_name": "fishing",
   "fishing_channel_key": "",
   "fishing_region": "us-gc",
+  "region_codes_enabled": true,
 
   "alert_zip_codes": ["60601", "63101"],
   "alert_poll_seconds": 60,
