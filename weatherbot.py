@@ -741,6 +741,11 @@ class WeatherBot:
         LOG.info("Weather bot is ready on #%s; API channel #%s", actual, actual_api)
         if self.config.fishing_channel_index is None:
             LOG.info("#fishing is disabled (set fishing_channel_index to enable it)")
+        elif not self.config.region_codes_enabled:
+            LOG.info(
+                "#fishing is ready on channel %d (region codes off)",
+                self.config.fishing_channel_index,
+            )
         else:
             LOG.info(
                 "#fishing is ready on channel %d (requires region %s)",
